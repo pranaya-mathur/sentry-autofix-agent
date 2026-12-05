@@ -1,0 +1,33 @@
+eligible_exception_types:
+  - AttributeError
+  - TypeError
+  - KeyError
+  - IndexError
+  - ValueError
+  - ZeroDivisionError
+  - AssertionError
+  - NameError
+
+ineligible_patterns:
+  - "(?i)connection\\s+(refused|reset|timed?\\s*out)"
+  - "(?i)authentication\\s+failed"
+  - "(?i)unauthorized"
+  - "(?i)forbidden"
+  - "(?i)expired\\s+(token|credential|certificate)"
+  - "(?i)payment"
+  - "(?i)stripe"
+  - "(?i)database\\s+(unavailable|down)"
+  - "(?i)operationalerror"
+  - "(?i)could\\s+not\\s+connect"
+  - "(?i)dns\\s+resolution"
+  - "(?i)ssl\\s+error"
+
+escalate_keywords:
+  - dependency upgrade
+  - migration
+  - credentials
+  - infrastructure
+  - deployment
+
+require_in_app_frames: true
+max_uncertainty_escalate: true

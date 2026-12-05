@@ -1,0 +1,15 @@
+max_source_files: 3
+max_source_changed_lines: 50
+max_new_test_files: 2
+max_test_changed_lines: 150
+max_repair_attempts: 2
+require_regression_test: true
+require_fail_before_pass_after: true
+allow_dependency_changes: false
+allow_database_migrations: false
+allow_refactoring: false
+allow_auto_merge: false
+allow_deployment: false
+allow_file_deletions: false
+allow_file_renames: false
+allow_binary_changes: false

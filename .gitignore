@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[oc]
+*.egg-info/
+build/
+dist/
+wheels/
+.venv/
+*.egg
+
+# Env / secrets
+.env
+.env.local
+*.pem
+*.key
+!fixtures/**/*.key
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Runtime artifacts
+artifacts/
+workspaces/
+.data/
+*.db
+*.sqlite3
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Docker / local
+docker-data/
+
+# Agent outputs
+/tmp-autofix/
+*.log

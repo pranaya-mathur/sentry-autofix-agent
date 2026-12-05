@@ -1,0 +1,31 @@
+repositories:
+  - id: demo-backend
+    sentry:
+      organization: fixture-org
+      project: demo-backend
+      environments:
+        - staging
+        - production
+    github:
+      owner: fixture-owner
+      repository: demo-backend
+      target_branch: main
+      reviewers:
+        - human-reviewer
+    local:
+      path: fixtures/demo-backend
+    execution:
+      language: python
+      test_commands:
+        - ["{python}", "-m", "pytest", "-q", "tests/test_users.py"]
+      lint_commands:
+        - ["{python}", "-m", "compileall", "-q", "src"]
+      allowed_source_paths:
+        - "src/**"
+      allowed_test_paths:
+        - "tests/**"
+    policy:
+      max_source_files: 3
+      max_source_changed_lines: 50
+    release_mappings:
+      "demo-backend@1.0.0": "HEAD"
