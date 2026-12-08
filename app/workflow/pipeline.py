@@ -97,6 +97,20 @@ class RepairPipeline:
                 )
                 return job
 
+            allowed_envs = set(repo.sentry.environments or [])
+            if allowed_envs and issue.environment and issue.environment not in allowed_envs:
+                reason = (
+                    f"Environment '{issue.environment}' not in allowlist "
+                    f"{sorted(allowed_envs)}"
+                )
+                self.wf.transition(
+                    job,
+                    JobState.INELIGIBLE,
+                    reason=reason,
+                    failure_reason=reason,
+                )
+                return job
+
             self.wf.register_fingerprint(
                 job, repository_id=repo.id, target_branch=repo.github.target_branch
             )

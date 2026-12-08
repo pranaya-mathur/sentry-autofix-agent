@@ -36,6 +36,16 @@ class WorkflowController:
         scenario_label: str | None = None,
         delivery_id: str | None = None,
     ) -> RepairJob:
+        # Exact webhook delivery replay — return the prior job without new work.
+        if delivery_id:
+            prior_delivery = self.session.scalar(
+                select(IssueFingerprint).where(IssueFingerprint.delivery_id == delivery_id)
+            )
+            if prior_delivery:
+                prior_job = self.session.get(RepairJob, prior_delivery.repair_job_id)
+                if prior_job:
+                    return prior_job
+
         # Deduplicate when we know repo + branch
         if repository_id and target_branch:
             existing = self.session.scalar(
@@ -68,6 +78,20 @@ class WorkflowController:
                 self.session.flush()
                 self._record_transition(dup, None, JobState.DUPLICATE, "duplicate fingerprint")
                 return dup
+        else:
+            # Without repo mapping yet, still collapse concurrent deliveries for the same issue.
+            active = self.session.scalar(
+                select(RepairJob)
+                .where(
+                    RepairJob.sentry_org == sentry_org,
+                    RepairJob.sentry_project == sentry_project,
+                    RepairJob.sentry_issue_id == sentry_issue_id,
+                    RepairJob.state.notin_([s.value for s in JobState if is_terminal(s)]),
+                )
+                .order_by(RepairJob.created_at.asc())
+            )
+            if active:
+                return active
 
         job = RepairJob(
             sentry_org=sentry_org,

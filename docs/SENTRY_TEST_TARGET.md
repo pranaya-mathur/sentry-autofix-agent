@@ -10,12 +10,19 @@ Dedicated demo path. **Not** production. The Autofix Agent itself is **not** ins
 | Organization name | Mobcoder |
 | Project slug | `autofix-test-target` |
 | Platform | `python-fastapi` |
-| Verification issue ID | `7888429670` |
+| Verification issue ID (display-name) | `7888429670` |
 | Short ID | `AUTOFIX-TEST-TARGET-2` |
 | Exception | `TypeError: 'NoneType' object is not subscriptable` |
 | Culprit | `autofix_test_target.users.get_display_name` |
 | Issue URL | https://mobcoder-j0.sentry.io/issues/7888429670/ |
 | Release mapping | `autofix-test-target@1.0.0` → `9907e3abd69879cb0b74f99e081bcf446ae6b6f0` |
+| Second demo issue ID (preference) | `7888501609` |
+| Short ID | `AUTOFIX-TEST-TARGET-3` |
+| Exception | `KeyError: 'theme'` |
+| Culprit | `/users/{user_id}/preferences/{key}` |
+| Issue URL | https://mobcoder-j0.sentry.io/issues/7888501609/ |
+| Release mapping | `autofix-test-target@1.1.0` → `e4d6e2c45530b2ad1f17db9599fde05788b2bd91` |
+| Defect branch | `demo/preference-defect-v1.1.0` |
 
 ## Independent GitHub test repository
 

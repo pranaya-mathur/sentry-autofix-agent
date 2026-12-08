@@ -50,6 +50,7 @@ repositories:
       language: python
       test_commands:
         - ["{python}", "-m", "pytest", "-q", "--tb=short", "tests/test_regression_null.py"]
+        - ["{python}", "-m", "pytest", "-q", "--tb=short", "tests/test_regression_preference.py"]
         - ["{python}", "-m", "pytest", "-q", "--tb=short", "tests/test_users.py"]
       lint_commands:
         - ["{python}", "-m", "compileall", "-q", "src"]
@@ -63,3 +64,5 @@ repositories:
     release_mappings:
       # Immutable baseline commit for the intentional defect (do not use HEAD for LIVE)
       "autofix-test-target@1.0.0": "9907e3abd69879cb0b74f99e081bcf446ae6b6f0"
+      # Distinct preference KeyError scenario (branch demo/preference-defect-v1.1.0)
+      "autofix-test-target@1.1.0": "e4d6e2c45530b2ad1f17db9599fde05788b2bd91"

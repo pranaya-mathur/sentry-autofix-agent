@@ -9,8 +9,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from app.api.deps import require_api_auth
+from app.config.repositories import load_repository_config
 from app.config.settings import get_settings
-from app.integrations.sentry.webhook import verify_sentry_signature
+from app.integrations.sentry.webhook import (
+    evaluate_webhook_acceptance,
+    parse_webhook_issue_ref,
+    verify_sentry_signature,
+)
+from app.logging_setup import get_logger
 from app.persistence.db import get_session, init_db
 from app.persistence.models import (
     EvidenceRecord,
@@ -21,6 +27,7 @@ from app.workflow.controller import WorkflowController
 from app.workflow.states import JobState
 
 router = APIRouter()
+log = get_logger(__name__)
 
 
 class CreateRepairRequest(BaseModel):
@@ -69,34 +76,87 @@ async def sentry_webhook(request: Request) -> dict[str, Any]:
         if not verify_sentry_signature(raw, signature, settings.sentry_webhook_secret):
             raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
     resource = request.headers.get("sentry-hook-resource", "")
-    action = payload.get("action")
     delivery_id = request.headers.get("request-id")
+    ref = parse_webhook_issue_ref(payload=payload, resource=resource)
 
-    # Persist before ack
+    repos = load_repository_config(settings.repository_config_path)
+    expected_org = settings.sentry_organization or "fixture-org"
+    org_repos = [r for r in repos if r.sentry.organization == expected_org]
+    allowed_projects = {r.sentry.project for r in org_repos}
+    allowed_environments: set[str] = set()
+    for repo in org_repos:
+        allowed_environments.update(repo.sentry.environments)
+
+    decision = evaluate_webhook_acceptance(
+        ref=ref,
+        expected_organization=expected_org,
+        allowed_projects=allowed_projects,
+        allowed_environments=allowed_environments,
+    )
+    if decision.ignored:
+        log.info(
+            "webhook_ignored",
+            reason=decision.reason,
+            resource=ref.resource,
+            action=ref.action,
+            delivery_id=delivery_id,
+        )
+        return {
+            "accepted": False,
+            "ignored": True,
+            "reason": decision.reason,
+        }
+    if not decision.accepted:
+        log.info(
+            "webhook_rejected",
+            reason=decision.reason,
+            project=ref.project_slug,
+            organization=ref.organization_slug,
+            environment=ref.environment,
+            delivery_id=delivery_id,
+        )
+        raise HTTPException(status_code=decision.http_status, detail=decision.reason)
+
+    # Persist accepted repair jobs before acknowledging delivery.
     init_db()
-    issue = (payload.get("data") or {}).get("issue") or {}
-    issue_id = str(issue.get("id") or payload.get("issue_id") or "")
-    if not issue_id:
-        raise HTTPException(status_code=400, detail="Missing issue id")
-
-    org = settings.sentry_organization or "fixture-org"
-    project = (
-        (issue.get("project") or {}).get("slug")
-        if isinstance(issue.get("project"), dict)
-        else issue.get("project")
-    ) or "demo-backend"
+    org = expected_org
+    project = ref.project_slug or ""
+    matched = next(
+        (
+            r
+            for r in org_repos
+            if r.sentry.project == project
+        ),
+        None,
+    )
 
     with get_session() as session:
         wf = WorkflowController(session)
         job = wf.create_job(
             sentry_org=org,
-            sentry_project=str(project),
-            sentry_issue_id=issue_id,
+            sentry_project=project,
+            sentry_issue_id=ref.issue_id,
             execution_mode=settings.execution_mode.value,
-            issue_payload={"webhook": payload, "resource": resource, "action": action},
+            # Store resource/action only — avoid retaining full untrusted webhook bodies.
+            issue_payload={
+                "webhook_meta": {
+                    "resource": ref.resource,
+                    "action": ref.action,
+                    "environment": ref.environment,
+                    "delivery_id": delivery_id,
+                }
+            },
             delivery_id=delivery_id,
+            repository_id=matched.id if matched else None,
+            target_branch=matched.github.target_branch if matched else None,
         )
         return {
             "accepted": True,
