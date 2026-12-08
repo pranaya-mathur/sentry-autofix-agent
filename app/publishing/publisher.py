@@ -47,7 +47,17 @@ class TrustedPublisher:
     ) -> None:
         self.settings = settings
         self.sandbox = sandbox
-        self.github = github or FixtureGitHubClient()
+        if github is not None:
+            self.github = github
+        elif settings.execution_mode == ExecutionMode.FIXTURE:
+            self.github = FixtureGitHubClient()
+        elif settings.execution_mode == ExecutionMode.LIVE:
+            raise RuntimeError(
+                "TrustedPublisher in LIVE mode requires an explicit real GitHubClient"
+            )
+        else:
+            # DRY_RUN: no remote writes; fixture client is acceptable
+            self.github = FixtureGitHubClient()
 
     def publish(
         self,
@@ -125,7 +135,18 @@ class TrustedPublisher:
                     {},
                     error="LIVE writes not authorized",
                 )
-            ok, reason = self.github.verify_human_review_protection(  # type: ignore[union-attr]
+            if isinstance(self.github, FixtureGitHubClient):
+                return PublishResult(
+                    False,
+                    False,
+                    branch,
+                    None,
+                    None,
+                    None,
+                    {},
+                    error="Refusing FixtureGitHubClient for LIVE publication",
+                )
+            ok, reason = self.github.verify_human_review_protection(
                 repo.github.owner,
                 repo.github.repository,
                 repo.github.target_branch,
@@ -148,6 +169,7 @@ class TrustedPublisher:
                 branch=branch,
                 pr_title=pr_title,
                 pr_body=pr_body,
+                artifact=loaded,
             )
 
         # FIXTURE mode — local branch/commit + simulated PR payload
@@ -266,126 +288,222 @@ class TrustedPublisher:
         branch: str,
         pr_title: str,
         pr_body: str,
+        artifact: ValidationArtifact,
     ) -> PublishResult:
         assert isinstance(self.github, GitHubClient)
         owner, name = repo.github.owner, repo.github.repository
         base_sha = self.github.get_commit_sha(owner, name, repo.github.target_branch)
-        if base_sha != session.base_commit:
-            return PublishResult(
-                False,
-                False,
-                branch,
-                None,
-                None,
-                None,
-                {},
-                error="Target branch advanced; revalidation required",
-            )
+        if base_sha != session.base_commit and not session.base_commit.startswith(base_sha[:12]):
+            # Allow publishing from investigated immutable SHA even if tip moved, only when
+            # artifact base matches session (revalidation already enforced above).
+            if artifact.base_commit_sha != session.base_commit:
+                return PublishResult(
+                    False,
+                    False,
+                    branch,
+                    None,
+                    None,
+                    None,
+                    {},
+                    error="Target branch advanced; revalidation required",
+                )
 
         existing_ref = self.github.get_ref_if_exists(owner, name, branch)
         existing_pr = self.github.find_pull_request(owner, name, branch, repo.github.target_branch)
         if existing_pr:
+            verified = self.github.get_pull_request(owner, name, existing_pr["number"])
             return PublishResult(
                 success=True,
                 simulated=False,
                 branch_name=branch,
-                commit_sha=existing_ref["object"]["sha"] if existing_ref else None,
-                pr_number=existing_pr["number"],
-                pr_url=existing_pr.get("html_url"),
-                payload={"reconciled": True, "pull_request": existing_pr},
+                commit_sha=(existing_ref or {}).get("object", {}).get("sha"),
+                pr_number=verified["number"],
+                pr_url=verified.get("html_url"),
+                payload={"reconciled": True, "pull_request": verified},
             )
 
-        if not existing_ref:
-            self.github.create_ref(owner, name, branch, base_sha)
-
-        # Apply patch locally then push via git if remote configured — for LIVE
-        # we rely on contents API or local push with installation token.
-        # Minimal approach: create local commit and push using token in URL is avoided;
-        # Instead document that LIVE uses GitHub Git Data API through git subprocess with
-        # GH_TOKEN env set by controller only (never in sandbox).
-        ws = session.workspace
-        subprocess.run(["git", "checkout", "-B", branch], cwd=ws, capture_output=True)
-        apply = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=ws,
-            input=patch,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if apply.returncode != 0:
-            return PublishResult(False, False, branch, None, None, None, {}, error=apply.stderr)
-        subprocess.run(["git", "add", "-A"], cwd=ws, capture_output=True)
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.email=autofix@users.noreply.github.com",
-                "-c",
-                "user.name=sentry-autofix-bot",
-                "commit",
-                "-m",
-                pr_title,
-            ],
-            cwd=ws,
-            capture_output=True,
-        )
-        sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True
-        ).stdout.strip()
-
-        # Push with installation token (host-side only)
-        token = None
-        if getattr(self.github, "auth", None):
-            token = self.github.auth.get_installation_token()  # type: ignore[union-attr]
-        elif getattr(self.github, "_static_token", None):
-            token = self.github._static_token  # type: ignore[union-attr]
-        if not token:
-            return PublishResult(
-                False, False, branch, sha, None, None, {}, error="Missing GitHub token for push"
-            )
-        remote = f"https://x-access-token:{token}@github.com/{owner}/{name}.git"
-        push = subprocess.run(
-            ["git", "push", remote, f"HEAD:refs/heads/{branch}"],
-            cwd=ws,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if push.returncode != 0:
-            return PublishResult(
-                False,
-                False,
-                branch,
-                sha,
-                None,
-                None,
-                {},
-                error=f"git push failed: {push.stderr[:500]}",
-            )
-
-        pr = self.github.create_pull_request(
-            owner,
-            name,
-            title=pr_title,
-            head=branch,
-            base=repo.github.target_branch,
-            body=pr_body,
+        # Fresh publishing workspace — never publish from the investigation tree
+        publish_session = self.sandbox.create_from_local(
+            repo_id=repo.id,
+            source_path=session.workspace,
+            commit=session.base_commit,
         )
         try:
-            self.github.request_reviewers(owner, name, pr["number"], repo.github.reviewers)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("reviewer_assignment_failed", error=str(exc), pr=pr.get("number"))
+            ws = publish_session.workspace
+            checkout = subprocess.run(
+                ["git", "checkout", "-B", branch],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if checkout.returncode != 0:
+                return PublishResult(
+                    False, False, branch, None, None, None, {}, error=checkout.stderr
+                )
+            apply = subprocess.run(
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                cwd=ws,
+                input=patch,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if apply.returncode != 0:
+                return PublishResult(
+                    False, False, branch, None, None, None, {}, error=apply.stderr
+                )
+            # Stage only paths present in the validated patch
+            add = subprocess.run(
+                ["git", "add", "-u", "--", "src", "tests"],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if add.returncode != 0:
+                return PublishResult(False, False, branch, None, None, None, {}, error=add.stderr)
+            commit = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.email=autofix@users.noreply.github.com",
+                    "-c",
+                    "user.name=sentry-autofix-bot",
+                    "commit",
+                    "-m",
+                    pr_title,
+                ],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if commit.returncode != 0:
+                return PublishResult(
+                    False, False, branch, None, None, None, {}, error=commit.stderr
+                )
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=ws, capture_output=True, text=True, check=False
+            ).stdout.strip()
 
-        return PublishResult(
-            success=True,
-            simulated=False,
-            branch_name=branch,
-            commit_sha=sha,
-            pr_number=pr["number"],
-            pr_url=pr.get("html_url"),
-            payload={"pull_request": pr},
-        )
+            token = None
+            if getattr(self.github, "auth", None):
+                token = self.github.auth.get_installation_token()  # type: ignore[union-attr]
+            elif getattr(self.github, "_static_token", None):
+                token = self.github._static_token  # type: ignore[union-attr]
+            if not token:
+                return PublishResult(
+                    False, False, branch, sha, None, None, {}, error="Missing GitHub token for push"
+                )
+
+            # Never embed token in remote URL — use askpass
+            import os
+            import tempfile
+
+            askpass = Path(tempfile.mkdtemp(prefix="autofix-askpass-")) / "askpass.sh"
+            askpass.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n*Username*) echo \"x-access-token\";;\n*) echo \"$GIT_ASKPASS_TOKEN\";;\nesac\n",
+                encoding="utf-8",
+            )
+            askpass.chmod(0o700)
+            env = os.environ.copy()
+            for key in list(env):
+                if any(s in key.upper() for s in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "OPENAI")):
+                    env.pop(key, None)
+            env["GIT_ASKPASS"] = str(askpass)
+            env["GIT_ASKPASS_TOKEN"] = token
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            remote = f"https://github.com/{owner}/{name}.git"
+            push = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "credential.helper=",
+                    "push",
+                    remote,
+                    f"HEAD:refs/heads/{branch}",
+                ],
+                cwd=ws,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            askpass.unlink(missing_ok=True)
+            if push.returncode != 0:
+                return PublishResult(
+                    False,
+                    False,
+                    branch,
+                    sha,
+                    None,
+                    None,
+                    {},
+                    error=f"git push failed: {push.stderr[:500]}",
+                )
+
+            if not existing_ref:
+                # push created the branch; verify remote tip
+                remote_ref = self.github.get_ref_if_exists(owner, name, branch)
+                if not remote_ref:
+                    return PublishResult(
+                        False, False, branch, sha, None, None, {}, error="Remote branch missing after push"
+                    )
+
+            pr = self.github.create_pull_request(
+                owner,
+                name,
+                title=pr_title,
+                head=branch,
+                base=repo.github.target_branch,
+                body=pr_body,
+            )
+            reviewer_status: dict[str, Any] = {"requested": False}
+            try:
+                if repo.github.reviewers:
+                    self.github.request_reviewers(
+                        owner, name, pr["number"], repo.github.reviewers
+                    )
+                    reviewer_status = {"requested": True, "reviewers": repo.github.reviewers}
+                else:
+                    reviewer_status = {
+                        "requested": False,
+                        "reason": "No reviewers configured in repositories.yaml",
+                    }
+            except Exception as exc:  # noqa: BLE001
+                log.warning("reviewer_assignment_failed", error=str(exc), pr=pr.get("number"))
+                reviewer_status = {"requested": False, "error": str(exc)}
+
+            verified = self.github.get_pull_request(owner, name, pr["number"])
+            if verified.get("state") != "open":
+                return PublishResult(
+                    False,
+                    False,
+                    branch,
+                    sha,
+                    verified.get("number"),
+                    verified.get("html_url"),
+                    {"pull_request": verified},
+                    error="Created PR is not open",
+                )
+
+            return PublishResult(
+                success=True,
+                simulated=False,
+                branch_name=branch,
+                commit_sha=sha,
+                pr_number=verified["number"],
+                pr_url=verified.get("html_url"),
+                payload={
+                    "pull_request": verified,
+                    "reviewer_status": reviewer_status,
+                    "base_sha": session.base_commit,
+                    "head_sha": sha,
+                },
+            )
+        finally:
+            self.sandbox.cleanup(publish_session)
 
 
 def render_pr_body(

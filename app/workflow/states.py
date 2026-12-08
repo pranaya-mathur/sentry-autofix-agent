@@ -18,6 +18,7 @@ class JobState(StrEnum):
     VALIDATING = "VALIDATING"
     PR_READY = "PR_READY"
     PR_CREATED = "PR_CREATED"
+    DRY_RUN_COMPLETE = "DRY_RUN_COMPLETE"
     AWAITING_HUMAN_REVIEW = "AWAITING_HUMAN_REVIEW"
     SKIPPED = "SKIPPED"
     DUPLICATE = "DUPLICATE"
@@ -40,6 +41,7 @@ TERMINAL_STATES: set[JobState] = {
     JobState.ESCALATED,
     JobState.FAILED,
     JobState.CANCELLED,
+    JobState.DRY_RUN_COMPLETE,
     JobState.AWAITING_HUMAN_REVIEW,
 }
 
@@ -114,6 +116,7 @@ ALLOWED_TRANSITIONS: dict[JobState, set[JobState]] = {
     },
     JobState.PR_READY: {
         JobState.PR_CREATED,
+        JobState.DRY_RUN_COMPLETE,
         JobState.ESCALATED,
         JobState.FAILED,
         JobState.CANCELLED,
@@ -122,6 +125,7 @@ ALLOWED_TRANSITIONS: dict[JobState, set[JobState]] = {
         JobState.AWAITING_HUMAN_REVIEW,
         JobState.FAILED,
     },
+    JobState.DRY_RUN_COMPLETE: set(),
     JobState.AWAITING_HUMAN_REVIEW: set(),
 }
 

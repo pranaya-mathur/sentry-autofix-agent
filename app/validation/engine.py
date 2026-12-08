@@ -54,16 +54,32 @@ class ValidationEngine:
         reasons.extend(diff_stats.violations)
 
         patch_hash = hashlib.sha256(patch.encode("utf-8")).hexdigest()
-        # FIXTURE: local pytest. Controlled fixtures/* demo targets may use local
-        # pytest in DRY_RUN. Untrusted/remote checkouts still require Docker.
-        local_fixture = bool(
-            repo.local and str(repo.local.path).replace("\\", "/").startswith("fixtures/")
-        )
+        # FIXTURE may use trusted local pytest. DRY_RUN/LIVE always require Docker
+        # for target-code execution — no fixtures/* host bypass.
         require_docker = (
             self.settings.sandbox_enabled
             and self.settings.execution_mode != ExecutionMode.FIXTURE
-            and not local_fixture
         )
+        if require_docker and not self.sandbox.docker_available():
+            return ValidationResult(
+                passed=False,
+                artifact=ValidationArtifact(
+                    repair_execution_id=job_id,
+                    sentry_issue_id=sentry_issue_id,
+                    repository_id=repo.id,
+                    target_branch=repo.github.target_branch,
+                    base_commit_sha=session.base_commit,
+                    candidate_patch_sha256=patch_hash,
+                    passed=False,
+                    failure_reasons=[
+                        "Docker sandbox required for DRY_RUN/LIVE target execution but unavailable"
+                    ],
+                ),
+                artifact_path=None,
+                reasons=[
+                    "Docker sandbox required for DRY_RUN/LIVE target execution but unavailable"
+                ],
+            )
 
         # Pre-check patch applies cleanly on pristine tree
         pristine = self.sandbox.create_from_local(
@@ -75,13 +91,22 @@ class ValidationEngine:
             before = self._run_regression(
                 pristine,
                 regression_test_path,
-                regression_commands or [["{python}", "-m", "pytest", "-q", regression_test_path]],
+                regression_commands
+                or [
+                    [
+                        "{python}",
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "--tb=short",
+                        regression_test_path,
+                    ]
+                ],
                 require_docker=require_docker,
             )
-            if before["exit_code"] == 0:
-                reasons.append(
-                    "Regression test unexpectedly passed before patch (defect not reproduced)"
-                )
+            before_ok, before_reason = self._assess_before_failure(before, regression_test_path)
+            if not before_ok:
+                reasons.append(before_reason)
 
             # Freeze regression test hash from pristine workspace
             reg_file = pristine.path(regression_test_path)
@@ -126,11 +151,22 @@ class ValidationEngine:
             after = self._run_regression(
                 pristine,
                 regression_test_path,
-                regression_commands or [["{python}", "-m", "pytest", "-q", regression_test_path]],
+                regression_commands
+                or [
+                    [
+                        "{python}",
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "--tb=short",
+                        regression_test_path,
+                    ]
+                ],
                 require_docker=require_docker,
             )
-            if after["exit_code"] != 0:
-                reasons.append("Regression test failed after patch")
+            after_ok, after_reason = self._assess_after_success(after, regression_test_path)
+            if not after_ok:
+                reasons.append(after_reason)
 
             existing = self._run_existing_tests(pristine, repo, require_docker=require_docker)
             if existing["exit_code"] != 0:
@@ -158,17 +194,19 @@ class ValidationEngine:
             if not security["ok"]:
                 reasons.append("Security protected-path check failed")
 
-            passed = len(reasons) == 0 and policy.require_fail_before_pass_after
             if policy.require_fail_before_pass_after:
                 passed = (
-                    before["exit_code"] != 0
-                    and after["exit_code"] == 0
+                    before_ok
+                    and after_ok
                     and existing["exit_code"] == 0
                     and not diff_stats.violations
                     and security["ok"]
+                    and not reasons
                 )
                 if not passed and not reasons:
                     reasons.append("Fail-before/pass-after gate failed")
+            else:
+                passed = len(reasons) == 0
 
             artifact = ValidationArtifact(
                 repair_execution_id=job_id,
@@ -190,7 +228,9 @@ class ValidationEngine:
                 sandbox_metadata={
                     "workspace": str(pristine.workspace),
                     "session_id": pristine.session_id,
-                    "docker_required_for_untrusted": self.settings.sandbox_enabled,
+                    "docker_required_for_untrusted": require_docker,
+                    "via_docker_before": before.get("via_docker"),
+                    "via_docker_after": after.get("via_docker"),
                 },
                 passed=passed,
                 failure_reasons=reasons,
@@ -210,14 +250,12 @@ class ValidationEngine:
         *,
         require_docker: bool,
     ) -> dict[str, Any]:
-        # Prefer running without docker for fixture speed; still argument-array safe.
-        cmd = commands[0] if commands else ["{python}", "-m", "pytest", "-q", test_path]
+        cmd = commands[0] if commands else ["{python}", "-m", "pytest", "-q", "--tb=short", test_path]
         try:
             result = self.sandbox.run_command(
                 session, cmd, require_docker=require_docker and self.settings.sandbox_enabled
             )
         except Exception as exc:  # noqa: BLE001
-            # If docker required and unavailable, mark blocked
             return {
                 "exit_code": 125,
                 "stdout": "",
@@ -231,6 +269,67 @@ class ValidationEngine:
             "timed_out": result.timed_out,
             "via_docker": result.via_docker,
         }
+
+    @staticmethod
+    def _combined_output(result: dict[str, Any]) -> str:
+        return f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}"
+
+    @classmethod
+    def _assess_before_failure(
+        cls, result: dict[str, Any], regression_test_path: str
+    ) -> tuple[bool, str]:
+        """Require a real defect reproduction — not collection/env failures."""
+        if result.get("blocked"):
+            return False, f"Regression before-run blocked: {result.get('stderr')}"
+        if result.get("timed_out"):
+            return False, "Regression before-run timed out"
+        if result.get("exit_code") == 0:
+            return False, "Regression test unexpectedly passed before patch (defect not reproduced)"
+        out = cls._combined_output(result)
+        lower = out.lower()
+        if "no tests collected" in lower or "collected 0 item" in lower:
+            return False, "Regression before-run collected no tests"
+        if (
+            "error during collection" in lower
+            or "importerror" in lower
+            or "modulenotfounderror" in lower
+            or "no module named" in lower
+        ):
+            return False, "Regression before-run failed during collection/import (not a defect repro)"
+        if "syntaxerror" in lower and "FAILED" not in out:
+            return False, "Regression before-run hit SyntaxError without executing tests"
+        test_hint = Path(regression_test_path).name
+        if test_hint not in out and regression_test_path not in out and "FAILED" not in out:
+            return False, "Regression before-run did not execute the expected test"
+        defect_markers = (
+            "TypeError",
+            "AssertionError",
+            "NoneType",
+            "not subscriptable",
+            "FAILED",
+            "assert ",
+        )
+        if not any(m in out for m in defect_markers):
+            return False, "Regression before-run nonzero exit lacked defect failure evidence"
+        return True, "ok"
+
+    @classmethod
+    def _assess_after_success(
+        cls, result: dict[str, Any], regression_test_path: str
+    ) -> tuple[bool, str]:
+        if result.get("blocked"):
+            return False, f"Regression after-run blocked: {result.get('stderr')}"
+        if result.get("timed_out"):
+            return False, "Regression after-run timed out"
+        if result.get("exit_code") != 0:
+            return False, "Regression test failed after patch"
+        out = cls._combined_output(result)
+        lower = out.lower()
+        if "no tests collected" in lower or "collected 0 item" in lower:
+            return False, "Regression after-run collected no tests"
+        if "skipped" in lower and "passed" not in lower and "1 passed" not in lower:
+            return False, "Regression after-run skipped without passing"
+        return True, "ok"
 
     def _run_existing_tests(
         self, session: SandboxSession, repo: RepositoryConfig, *, require_docker: bool

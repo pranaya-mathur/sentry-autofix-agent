@@ -106,6 +106,21 @@ def _extract_exception(event: dict[str, Any]) -> tuple[str | None, str | None, l
     return None, None, []
 
 
+def _normalize_release(raw: Any) -> str | None:
+    """Sentry may return release as a string or a nested object."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, dict):
+        for key in ("version", "shortVersion", "ref"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+    return str(raw)
+
+
 def normalize_issue_event(
     *,
     issue: dict[str, Any],
@@ -120,7 +135,7 @@ def normalize_issue_event(
     exc_type, exc_value, chain = _extract_exception(event)
 
     tags = {t.get("key"): t.get("value") for t in (event.get("tags") or []) if isinstance(t, dict)}
-    release = (
+    release = _normalize_release(
         event.get("release") or tags.get("release") or (issue.get("metadata") or {}).get("release")
     )
     environment = event.get("environment") or tags.get("environment")
@@ -145,7 +160,7 @@ def normalize_issue_event(
         permalink=permalink,
         level=event.get("level") or issue.get("level"),
         environment=environment,
-        release=str(release) if release else None,
+        release=release,
         exception_type=exc_type or (issue.get("metadata") or {}).get("type"),
         exception_value=exc_value or (issue.get("metadata") or {}).get("value"),
         exception_chain=chain,

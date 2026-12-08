@@ -84,6 +84,9 @@ class GitHubClient:
         except GitHubClientError as exc:
             if exc.status_code == 404:
                 return None
+            if exc.status_code == 403:
+                # Free private repos cannot use classic branch protection
+                return None
             raise
 
     def verify_human_review_protection(
@@ -180,6 +183,9 @@ class GitHubClient:
             return data[0]
         return None
 
+    def get_pull_request(self, owner: str, repo: str, number: int) -> dict[str, Any]:
+        return self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+
     def request_reviewers(
         self, owner: str, repo: str, pr_number: int, reviewers: list[str]
     ) -> dict[str, Any] | None:
@@ -258,6 +264,12 @@ class FixtureGitHubClient:
             if pr["head"]["ref"] == head and pr["base"]["ref"] == base:
                 return pr
         return None
+
+    def get_pull_request(self, owner: str, repo: str, number: int) -> dict[str, Any]:
+        for pr in self.pulls:
+            if pr["number"] == number:
+                return {**pr, "state": "open"}
+        raise GitHubClientError("Not found", status_code=404)
 
     def request_reviewers(
         self, owner: str, repo: str, pr_number: int, reviewers: list[str]

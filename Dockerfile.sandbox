@@ -1,0 +1,15 @@
+# Trusted execution image for target-repo pytest / compileall in DRY_RUN and LIVE.
+# Built by the controller — models cannot install arbitrary packages into this image.
+FROM python:3.12-slim
+
+RUN useradd --uid 65534 --user-group --no-create-home --shell /usr/sbin/nologin nobody || true \
+    && pip install --no-cache-dir \
+        pytest==8.3.5 \
+        fastapi==0.115.12 \
+        httpx==0.28.1 \
+        pydantic==2.11.3 \
+        python-dotenv==1.1.0 \
+        sentry-sdk==2.26.0
+
+WORKDIR /workspace
+USER nobody

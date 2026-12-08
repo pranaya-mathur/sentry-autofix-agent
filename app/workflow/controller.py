@@ -159,6 +159,7 @@ class WorkflowController:
                 JobState.CANCELLED,
                 JobState.AWAITING_HUMAN_REVIEW,
                 JobState.PR_CREATED,
+                JobState.DRY_RUN_COMPLETE,
             }
         }
         # Prefer jobs without lease or expired lease

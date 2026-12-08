@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     github_app_id: str = ""
     github_installation_id: str = ""
     github_private_key_path: str = ""
+    github_token: str = ""  # optional PAT/fine-grained token alternative to GitHub App
     github_api_base_url: str = "https://api.github.com"
 
     llm_provider: str = "openai"
@@ -58,7 +59,7 @@ class Settings(BaseSettings):
     cost_ceiling_usd: float | None = None
 
     sandbox_enabled: bool = True
-    sandbox_image: str = "python:3.12-slim"
+    sandbox_image: str = "sentry-autofix-sandbox:py312"
     sandbox_cpu_limit: float = 1.0
     sandbox_memory_limit: str = "512m"
     sandbox_pids_limit: int = 128
@@ -109,14 +110,18 @@ class Settings(BaseSettings):
         if mode == ExecutionMode.LIVE:
             if not self.live_execution_authorized:
                 errors.append("LIVE_EXECUTION_AUTHORIZED must be true for LIVE mode remote writes")
-            if not self.github_app_id:
-                errors.append("GITHUB_APP_ID is required for LIVE")
-            if not self.github_installation_id:
-                errors.append("GITHUB_INSTALLATION_ID is required for LIVE")
-            if not self.github_private_key_path:
-                errors.append("GITHUB_PRIVATE_KEY_PATH is required for LIVE")
-            elif not Path(self.github_private_key_path).expanduser().exists():
-                errors.append(f"GitHub private key not found: {self.github_private_key_path}")
+            has_token = bool(self.github_token.strip())
+            has_app = bool(
+                self.github_app_id
+                and self.github_installation_id
+                and self.github_private_key_path
+                and Path(self.github_private_key_path).expanduser().exists()
+            )
+            if not has_token and not has_app:
+                errors.append(
+                    "LIVE requires GITHUB_TOKEN or GitHub App "
+                    "(GITHUB_APP_ID + GITHUB_INSTALLATION_ID + GITHUB_PRIVATE_KEY_PATH)"
+                )
             if not self.sentry_webhook_secret:
                 # Webhook secret optional for CLI-triggered live repairs, warn-level only
                 pass

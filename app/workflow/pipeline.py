@@ -12,6 +12,7 @@ from app.agent.engine import AgentEngine, default_allowed_tools
 from app.agent.providers.base import LLMProvider
 from app.config.repositories import RepositoryConfig, load_repository_config, resolve_repository
 from app.config.settings import ExecutionMode, Settings
+from app.integrations.github.factory import build_github_client
 from app.integrations.sentry.client import FixtureSentryClient, SentryClient
 from app.integrations.sentry.normalize import NormalizedIssue, normalize_issue_event
 from app.logging_setup import get_logger
@@ -45,7 +46,10 @@ class RepairPipeline:
         self.registry = build_default_registry()
         self.provider = provider
         self.sentry = sentry
-        self.publisher = publisher or TrustedPublisher(settings, self.sandbox)
+        self.github = build_github_client(settings)
+        self.publisher = publisher or TrustedPublisher(
+            settings, self.sandbox, github=self.github
+        )
         self.validator = ValidationEngine(settings, self.sandbox)
         self.repos = load_repository_config(settings.repository_config_path)
 
@@ -97,6 +101,17 @@ class RepairPipeline:
                 job, repository_id=repo.id, target_branch=repo.github.target_branch
             )
             commit = self._resolve_commit(repo, issue)
+            if self.settings.execution_mode != ExecutionMode.FIXTURE and (
+                not commit or commit == "HEAD"
+            ):
+                self.wf.transition(
+                    job,
+                    JobState.ESCALATED,
+                    reason="immutable release→commit mapping required for DRY_RUN/LIVE",
+                    escalation_reason="missing immutable commit mapping for release",
+                )
+                return job
+
             self.wf.transition(
                 job,
                 JobState.REPOSITORY_RESOLVED,
@@ -108,21 +123,7 @@ class RepairPipeline:
                 base_commit_sha=commit,
             )
 
-            if not repo.local:
-                self.wf.transition(
-                    job,
-                    JobState.ESCALATED,
-                    reason="no local fixture path and remote clone not configured in this build path",
-                    escalation_reason="missing local repository path",
-                )
-                return job
-
-            source = Path(repo.local.path)
-            if not source.is_absolute():
-                source = Path.cwd() / source
-            session = self.sandbox.create_from_local(
-                repo_id=repo.id, source_path=source, commit=None
-            )
+            session = self._acquire_workspace(repo, commit)
             job.base_commit_sha = session.base_commit
             job.investigated_commit_sha = session.base_commit
             self.wf.transition(job, JobState.WORKSPACE_READY, reason="workspace ready")
@@ -247,7 +248,34 @@ class RepairPipeline:
                     payload=pub.payload,
                 )
             )
-            self.wf.transition(job, JobState.PR_CREATED, reason="publication complete")
+            if self.settings.execution_mode == ExecutionMode.DRY_RUN:
+                self.wf.transition(
+                    job,
+                    JobState.DRY_RUN_COMPLETE,
+                    reason="validated locally; remote writes suppressed in DRY_RUN",
+                )
+                self.sandbox.cleanup(session)
+                return job
+            if self.settings.execution_mode == ExecutionMode.FIXTURE:
+                # Simulated publication only — never claim a real remote PR
+                self.wf.transition(
+                    job, JobState.PR_CREATED, reason="SIMULATED publication complete"
+                )
+                self.wf.transition(
+                    job, JobState.AWAITING_HUMAN_REVIEW, reason="human review required (simulated)"
+                )
+                self.sandbox.cleanup(session)
+                return job
+            if pub.simulated or not pub.pr_url or not pub.pr_number:
+                self.wf.transition(
+                    job,
+                    JobState.FAILED,
+                    reason="LIVE publication missing verified remote PR",
+                    failure_reason="LIVE publication missing verified remote PR",
+                )
+                self.sandbox.cleanup(session)
+                return job
+            self.wf.transition(job, JobState.PR_CREATED, reason="remote PR verified")
             self.wf.transition(job, JobState.AWAITING_HUMAN_REVIEW, reason="human review required")
             self.sandbox.cleanup(session)
             return job
@@ -303,6 +331,51 @@ class RepairPipeline:
         # Never guess remotely — for fixture local path, HEAD is fine
         return "HEAD"
 
+    def _acquire_workspace(self, repo: RepositoryConfig, commit: str):
+        mode = self.settings.execution_mode
+        if mode == ExecutionMode.FIXTURE:
+            if not repo.local:
+                raise RuntimeError("FIXTURE requires local repository path")
+            source = Path(repo.local.path)
+            if not source.is_absolute():
+                source = Path.cwd() / source
+            return self.sandbox.create_from_local(
+                repo_id=repo.id, source_path=source, commit=None if commit == "HEAD" else commit
+            )
+
+        token = None
+        if getattr(self.github, "_static_token", None):
+            token = self.github._static_token  # type: ignore[attr-defined]
+        elif getattr(self.github, "auth", None):
+            token = self.github.auth.get_installation_token()  # type: ignore[union-attr]
+
+        # Prefer authenticated remote clone for DRY_RUN/LIVE
+        if token:
+            return self.sandbox.create_from_github(
+                repo_id=repo.id,
+                owner=repo.github.owner,
+                repository=repo.github.repository,
+                commit=commit if commit != "HEAD" else self.github.get_commit_sha(  # type: ignore[union-attr]
+                    repo.github.owner, repo.github.repository, repo.github.target_branch
+                ),
+                token=token,
+            )
+
+        # Read-only public clone attempt without token
+        try:
+            return self.sandbox.create_from_github(
+                repo_id=repo.id,
+                owner=repo.github.owner,
+                repository=repo.github.repository,
+                commit=commit,
+                token=None,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Remote repository acquisition failed; configure GITHUB_TOKEN or GitHub App "
+                f"credentials for private repos ({exc})"
+            ) from exc
+
     def _run_agent(
         self,
         job: RepairJob,
@@ -329,6 +402,8 @@ class RepairPipeline:
             session=session,
             repository_id=repo.id,
             allowed_tools=default_allowed_tools(),
+            sandbox_manager=self.sandbox,
+            require_docker_for_tests=self.settings.execution_mode != ExecutionMode.FIXTURE,
         )
         engine = AgentEngine(
             provider=provider,

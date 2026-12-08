@@ -50,6 +50,8 @@ class ToolContext:
     escalated: bool = False
     escalation_reason: str | None = None
     max_output_chars: int = 20_000
+    sandbox_manager: Any | None = None
+    require_docker_for_tests: bool = False
 
     def add_evidence(
         self,
@@ -375,12 +377,27 @@ def build_default_registry() -> ToolRegistry:
         target = normalize_relpath(args.get("target", "tests"))
         if not (target == "tests" or target.startswith("tests/")):
             raise ToolError("Only tests/ targets are permitted")
-        cmd = ["{python}", "-m", "pytest", "-q", target]
+        cmd = ["{python}", "-m", "pytest", "-q", "--tb=short", target]
+        if ctx.require_docker_for_tests:
+            if ctx.sandbox_manager is None:
+                raise ToolError("Sandbox manager required for Docker-isolated test execution")
+            try:
+                result = ctx.sandbox_manager.run_command(
+                    ctx.session, cmd, require_docker=True, timeout=120
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(str(exc)) from exc
+            return {
+                "exit_code": result.exit_code,
+                "stdout": result.stdout[-10_000:],
+                "stderr": result.stderr[-10_000:],
+                "via_docker": result.via_docker,
+                "timed_out": result.timed_out,
+            }
         from app.sandbox.commands import resolve_command
 
         cmd = resolve_command(cmd)
-        # Investigation-time tests: prefer local interpreter inside workspace for fixture mode speed;
-        # production path uses sandbox manager with docker via caller. Here we run local bounded.
+        # FIXTURE-only trusted local path
         proc = subprocess.run(
             cmd,
             cwd=ctx.session.workspace,
@@ -393,6 +410,7 @@ def build_default_registry() -> ToolRegistry:
             "exit_code": proc.returncode,
             "stdout": proc.stdout[-10_000:],
             "stderr": proc.stderr[-10_000:],
+            "via_docker": False,
         }
 
     specs = [
