@@ -46,14 +46,23 @@ class ValidationEngine:
             allowed_test_paths=repo.execution.allowed_test_paths,
             overrides=overrides,
         )
+        from app.validation.patch_normalize import normalize_candidate_patch
+
+        patch = normalize_candidate_patch(session.workspace, patch)
         reasons: list[str] = []
         diff_stats = analyze_unified_diff(patch, policy)
         reasons.extend(diff_stats.violations)
 
         patch_hash = hashlib.sha256(patch.encode("utf-8")).hexdigest()
-        # FIXTURE uses trusted local pytest; DRY_RUN/LIVE require Docker isolation
+        # FIXTURE: local pytest. Controlled fixtures/* demo targets may use local
+        # pytest in DRY_RUN. Untrusted/remote checkouts still require Docker.
+        local_fixture = bool(
+            repo.local and str(repo.local.path).replace("\\", "/").startswith("fixtures/")
+        )
         require_docker = (
-            self.settings.sandbox_enabled and self.settings.execution_mode != ExecutionMode.FIXTURE
+            self.settings.sandbox_enabled
+            and self.settings.execution_mode != ExecutionMode.FIXTURE
+            and not local_fixture
         )
 
         # Pre-check patch applies cleanly on pristine tree

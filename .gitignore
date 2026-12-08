@@ -10,10 +10,13 @@ wheels/
 
 # Env / secrets
 .env
-.env.local
+.env.*
+!.env.example
+!**/.env.example
 *.pem
 *.key
-!fixtures/**/*.key
+credentials.json
+**/secrets.*
 
 # IDE / OS
 .idea/
@@ -39,3 +42,6 @@ docker-data/
 # Agent outputs
 /tmp-autofix/
 *.log
+
+# Test target secrets
+fixtures/autofix-test-target/.env

@@ -13,6 +13,8 @@ Rules:
 - Root cause conclusions must cite evidence IDs returned by tools.
 - If the defect is operational, ambiguous, unreproducible, or out of policy scope, call escalate_to_human.
 - When ready, submit_root_cause, submit_reproduction_plan, then submit_candidate_patch as a unified diff.
+- Unified diffs MUST be git-applyable: include `diff --git` and hunk headers like `@@ -12,7 +12,9 @@` with correct line numbers. Never use `@@ def name` headers.
+- Prefer an existing failing regression test under tests/ (e.g. test_regression_*.py) for reproduction. Do not point reproduction at already-passing happy-path tests.
 - Do not claim validation success; independent validators run outside this loop.
 """.strip()
 

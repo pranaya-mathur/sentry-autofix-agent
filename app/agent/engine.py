@@ -71,6 +71,8 @@ class AgentEngine:
         model_requests = 0
         tool_calls = 0
         token_usage = 0
+        nudges = 0
+        max_nudges = 2
         input_list: list[dict[str, Any]] = list(ctx.messages)
 
         while True:
@@ -137,7 +139,31 @@ class AgentEngine:
                 )
 
             if not response.tool_calls:
-                # No more tools — terminate
+                # Model replied with prose only. Nudge toward required outcome tools
+                # before terminating, while budget remains.
+                if (
+                    not tool_ctx.candidate_patch
+                    and not tool_ctx.escalated
+                    and nudges < max_nudges
+                    and model_requests < self.max_model_requests
+                ):
+                    nudges += 1
+                    if response.output_text:
+                        input_list.append(
+                            {"role": "assistant", "content": response.output_text}
+                        )
+                    input_list.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Do not answer in prose only. Call tools to finish: "
+                                "submit_root_cause (with evidence IDs), "
+                                "submit_reproduction_plan, then submit_candidate_patch "
+                                "as a unified diff — or escalate_to_human if blocked."
+                            ),
+                        }
+                    )
+                    continue
                 stop = "completed" if tool_ctx.candidate_patch else "no_tool_calls"
                 return self._result(
                     tool_ctx,

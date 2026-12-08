@@ -83,6 +83,13 @@ class Settings(BaseSettings):
             return v.upper()
         return v
 
+    @field_validator("cost_ceiling_usd", mode="before")
+    @classmethod
+    def _empty_cost_to_none(cls, v: Any) -> Any:
+        if v is None or (isinstance(v, str) and v.strip() == ""):
+            return None
+        return v
+
     def validate_for_mode(self) -> list[str]:
         """Return list of configuration errors for the current execution mode."""
         errors: list[str] = []

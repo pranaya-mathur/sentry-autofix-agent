@@ -149,16 +149,17 @@ def build_default_registry() -> ToolRegistry:
     reg = ToolRegistry()
 
     def list_files(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        rel = args.get("path", ".")
-        root = resolve_safe_path(ctx.session.workspace, rel)
+        rel = args.get("path") or "."
+        workspace = ctx.session.workspace.resolve()
+        root = resolve_safe_path(workspace, rel)
         if not root.exists():
             raise ToolError("Path not found")
         entries = []
         for p in sorted(root.rglob("*")):
-            if ".git" in p.parts:
+            if ".git" in p.parts or p.name.startswith(".env"):
                 continue
             if p.is_file():
-                rel_path = str(p.relative_to(ctx.session.workspace)).replace("\\", "/")
+                rel_path = str(p.relative_to(workspace)).replace("\\", "/")
                 entries.append(rel_path)
             if len(entries) >= int(args.get("limit", 200)):
                 break
@@ -166,8 +167,10 @@ def build_default_registry() -> ToolRegistry:
 
     def search_code(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         pattern = args["pattern"]
-        path = args.get("path", ".")
-        resolve_safe_path(ctx.session.workspace, path)
+        path = args.get("path") or "."
+        if not path.strip():
+            path = "."
+        resolve_safe_path(ctx.session.workspace.resolve(), path)
         cmd = ["rg", "-n", "--no-heading", "-m", "50", pattern, path]
         proc = subprocess.run(
             cmd,
@@ -322,8 +325,15 @@ def build_default_registry() -> ToolRegistry:
         patch = args.get("unified_diff") or ""
         if not patch.strip():
             raise ToolError("Empty patch")
-        ctx.candidate_patch = patch
-        return {"accepted": True, "patch_sha256": hashlib.sha256(patch.encode()).hexdigest()}
+        from app.validation.patch_normalize import normalize_candidate_patch
+
+        normalized = normalize_candidate_patch(ctx.session.workspace, patch)
+        ctx.candidate_patch = normalized
+        return {
+            "accepted": True,
+            "normalized": normalized != patch,
+            "patch_sha256": hashlib.sha256(normalized.encode()).hexdigest(),
+        }
 
     def escalate_to_human(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         ctx.escalated = True

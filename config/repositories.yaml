@@ -1,4 +1,5 @@
 repositories:
+  # Local FIXTURE demo mapping (synthetic org/project)
   - id: demo-backend
     sentry:
       organization: fixture-org
@@ -29,3 +30,34 @@ repositories:
       max_source_changed_lines: 50
     release_mappings:
       "demo-backend@1.0.0": "HEAD"
+
+  # Live dedicated test target (Mobcoder org) — Autofix reads Sentry issues here
+  - id: autofix-test-target
+    sentry:
+      organization: mobcoder-j0
+      project: autofix-test-target
+      environments:
+        - staging
+    github:
+      owner: pranaya-mathur
+      repository: sentry-autofix-agent
+      target_branch: main
+      reviewers: []
+    local:
+      path: fixtures/autofix-test-target
+    execution:
+      language: python
+      test_commands:
+        - ["{python}", "-m", "pytest", "-q", "tests/test_regression_null.py"]
+        - ["{python}", "-m", "pytest", "-q", "tests/test_users.py"]
+      lint_commands:
+        - ["{python}", "-m", "compileall", "-q", "src"]
+      allowed_source_paths:
+        - "src/**"
+      allowed_test_paths:
+        - "tests/**"
+    policy:
+      max_source_files: 3
+      max_source_changed_lines: 50
+    release_mappings:
+      "autofix-test-target@1.0.0": "HEAD"

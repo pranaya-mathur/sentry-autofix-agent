@@ -85,7 +85,16 @@ class SandboxManager:
         shutil.copytree(
             source_path,
             workspace,
-            ignore=shutil.ignore_patterns(".venv", "node_modules", "__pycache__", ".pytest_cache"),
+            ignore=shutil.ignore_patterns(
+                ".venv",
+                "node_modules",
+                "__pycache__",
+                ".pytest_cache",
+                ".env",
+                ".env.*",
+                "*.pem",
+                "*.key",
+            ),
         )
         self._ensure_git(workspace)
         base = commit or self._rev_parse(workspace, "HEAD")

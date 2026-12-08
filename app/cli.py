@@ -178,9 +178,14 @@ def repair_run(
 
     with get_session() as session:
         wf = WorkflowController(session)
+        # Prefer explicit CLI flags; otherwise leave project empty so normalize
+        # uses the issue payload's project slug (required for DRY_RUN/LIVE mapping).
+        default_project = (
+            "demo-backend" if settings.execution_mode == ExecutionMode.FIXTURE else ""
+        )
         job = wf.create_job(
             sentry_org=org or settings.sentry_organization or "fixture-org",
-            sentry_project=project or "demo-backend",
+            sentry_project=project or default_project,
             sentry_issue_id=issue,
             execution_mode=settings.execution_mode.value,
             scenario_label=scenario,
@@ -188,6 +193,13 @@ def repair_run(
         pipeline = RepairPipeline(settings=settings, session=session)
         job = pipeline.process(job)
         console.print({"repair_id": job.id, "state": job.state})
+        if job.escalation_reason or job.failure_reason:
+            console.print(
+                {
+                    "escalation_reason": job.escalation_reason,
+                    "failure_reason": job.failure_reason,
+                }
+            )
 
 
 @app.command("repair-status")

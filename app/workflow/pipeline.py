@@ -272,12 +272,21 @@ class RepairPipeline:
                 token=self.settings.sentry_api_token,
             )
         issue_raw, event = client.fetch_issue_bundle(job.sentry_issue_id)
+        # Prefer issue-reported project; job.sentry_project is only a hint when set.
+        issue_project = None
+        raw_project = issue_raw.get("project")
+        if isinstance(raw_project, dict):
+            issue_project = raw_project.get("slug")
+        elif isinstance(raw_project, str):
+            issue_project = raw_project
         normalized = normalize_issue_event(
             issue=issue_raw,
             event=event,
-            organization=job.sentry_org,
-            project=job.sentry_project,
+            organization=job.sentry_org or None,
+            project=issue_project or (job.sentry_project or None),
         )
+        if normalized.project_slug and not job.sentry_project:
+            job.sentry_project = normalized.project_slug
         job.issue_payload = {
             "issue": issue_raw,
             "event": event,
