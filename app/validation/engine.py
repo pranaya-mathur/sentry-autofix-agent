@@ -38,6 +38,7 @@ class ValidationEngine:
         patch: str,
         regression_test_path: str,
         regression_commands: list[list[str]] | None = None,
+        expected_exception: str | None = None,
     ) -> ValidationResult:
         overrides = repo.policy.model_dump(exclude_none=True)
         policy = load_repair_policy(
@@ -88,6 +89,20 @@ class ValidationEngine:
             commit=session.base_commit,
         )
         try:
+            # Fail-before for a regression test the patch itself introduces:
+            # apply ONLY that test file, run it against unfixed source, then reset.
+            staged_new_test = False
+            if not pristine.path(regression_test_path).exists():
+                from app.validation.patch_normalize import extract_file_sections
+
+                test_only = extract_file_sections(patch, {regression_test_path})
+                if test_only:
+                    staged = subprocess.run(
+                        ["git", "apply", "--whitespace=nowarn", "-"],
+                        cwd=pristine.workspace, input=test_only,
+                        capture_output=True, text=True, check=False,
+                    )
+                    staged_new_test = staged.returncode == 0
             before = self._run_regression(
                 pristine,
                 regression_test_path,
@@ -105,8 +120,20 @@ class ValidationEngine:
                 require_docker=require_docker,
             )
             before_ok, before_reason = self._assess_before_failure(before, regression_test_path)
+            if before_ok and expected_exception:
+                short = expected_exception.rsplit(".", 1)[-1]
+                if short not in self._combined_output(before):
+                    before_ok = False
+                    before_reason = (
+                        f"Regression before-run failed but did not reproduce the Sentry exception {short}"
+                    )
             if not before_ok:
                 reasons.append(before_reason)
+            if staged_new_test:
+                subprocess.run(["git", "checkout", "--", "."], cwd=pristine.workspace,
+                               capture_output=True, check=False)
+                subprocess.run(["git", "clean", "-fdq"], cwd=pristine.workspace,
+                               capture_output=True, check=False)
 
             # Freeze regression test hash from pristine workspace
             reg_file = pristine.path(regression_test_path)

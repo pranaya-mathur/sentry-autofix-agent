@@ -354,8 +354,16 @@ class TrustedPublisher:
                     False, False, branch, None, None, None, {}, error=apply.stderr
                 )
             # Stage only paths present in the validated patch
+            import re as _re
+
+            patch_paths = sorted(
+                {
+                    m.group(1)
+                    for m in _re.finditer(r"^\+\+\+ b/(\S+)", patch, flags=_re.MULTILINE)
+                }
+            ) or ["src", "tests"]
             add = subprocess.run(
-                ["git", "add", "-u", "--", "src", "tests"],
+                ["git", "add", "--", *patch_paths],
                 cwd=ws,
                 capture_output=True,
                 text=True,

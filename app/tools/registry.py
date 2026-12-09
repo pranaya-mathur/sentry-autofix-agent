@@ -52,6 +52,8 @@ class ToolContext:
     max_output_chars: int = 20_000
     sandbox_manager: Any | None = None
     require_docker_for_tests: bool = False
+    expected_exception: str | None = None
+    repro_precheck_attempts: int = 0
 
     def add_evidence(
         self,
@@ -293,15 +295,17 @@ def build_default_registry() -> ToolRegistry:
         return {"diff": proc.stdout[:20_000]}
 
     def inspect_existing_tests(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        tests = []
-        for p in (
-            sorted((ctx.session.workspace / "tests").rglob("test_*.py"))
-            if (ctx.session.workspace / "tests").exists()
-            else []
-        ):
-            rel = str(p.relative_to(ctx.session.workspace)).replace("\\", "/")
-            tests.append(rel)
-        return {"tests": tests[:100]}
+        ws = ctx.session.workspace
+        skip = {".git", "node_modules", ".venv", "venv", "__pycache__", "site-packages"}
+        tests: list[str] = []
+        for p in sorted(ws.rglob("test_*.py")):
+            rel_parts = p.relative_to(ws).parts
+            if any(part in skip for part in rel_parts):
+                continue
+            tests.append("/".join(rel_parts))
+            if len(tests) >= 100:
+                break
+        return {"tests": tests}
 
     def inspect_repository_structure(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         structure = []
@@ -329,7 +333,52 @@ def build_default_registry() -> ToolRegistry:
             raise ToolError("Empty patch")
         from app.validation.patch_normalize import normalize_candidate_patch
 
+        from app.validation.patch_normalize import git_apply_check
+
         normalized = normalize_candidate_patch(ctx.session.workspace, patch)
+        if not git_apply_check(ctx.session.workspace, normalized):
+            raise ToolError(
+                "Patch does not apply cleanly with `git apply`. Resubmit a valid unified diff: "
+                "each file needs `diff --git`, `--- a/<path>` (or `--- /dev/null` for new files), "
+                "`+++ b/<path>`, correct @@ hunk headers, and every added line must start with '+'."
+            )
+        plan_test = str((ctx.reproduction_plan or {}).get("test_path") or "").strip().split("::")[0].lstrip("./")
+        if plan_test:
+            import re as _re
+
+            patch_files = set(_re.findall(r"^\+\+\+ b/(\S+)", normalized, flags=_re.MULTILINE))
+            import logging as _lg
+
+            if not (ctx.session.workspace / plan_test).exists() and plan_test not in patch_files:
+                raise ToolError(
+                    f"Your reproduction plan's test_path '{plan_test}' does not exist in the repository "
+                    "and is not added by this patch. Include that new test file (with its full content) "
+                    "in the SAME unified diff as the source fix, then resubmit."
+                )
+        # Pre-flight: a NEW regression test must fail with the Sentry exception on unfixed code.
+        if plan_test and plan_test in patch_files and not (ctx.session.workspace / plan_test).exists() \
+                and ctx.expected_exception and ctx.repro_precheck_attempts < 3:
+            ctx.repro_precheck_attempts += 1
+            from app.validation.patch_normalize import extract_file_sections
+
+            test_only = extract_file_sections(normalized, {plan_test})
+            ws = ctx.session.workspace
+            applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=ws,
+                                     input=test_only, capture_output=True, text=True, check=False)
+            try:
+                if applied.returncode == 0:
+                    res = run_approved_test(ctx, {"target": plan_test})
+                    out = f"{res.get('stdout', '')}\n{res.get('stderr', '')}"
+                    short = ctx.expected_exception.rsplit(".", 1)[-1]
+                    if res.get("exit_code") == 0 or short not in out:
+                        raise ToolError(
+                            f"Pre-flight check: your new test {plan_test} does not reproduce the Sentry "
+                            f"{short} on the UNFIXED code (attempt {ctx.repro_precheck_attempts}/3). "
+                            f"Fix the test so it triggers {short}, then resubmit. pytest output tail:\n{out[-2500:]}"
+                        )
+            finally:
+                if applied.returncode == 0:
+                    (ws / plan_test).unlink(missing_ok=True)
         ctx.candidate_patch = normalized
         return {
             "accepted": True,
@@ -375,8 +424,9 @@ def build_default_registry() -> ToolRegistry:
     def run_approved_test(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         # Only allow pytest-style relative targets under tests/
         target = normalize_relpath(args.get("target", "tests"))
-        if not (target == "tests" or target.startswith("tests/")):
-            raise ToolError("Only tests/ targets are permitted")
+        parts = target.split("::")[0].split("/")
+        if ".." in parts or "tests" not in parts:
+            raise ToolError("Only targets inside a tests/ directory are permitted")
         cmd = ["{python}", "-m", "pytest", "-q", "--tb=short", target]
         if ctx.require_docker_for_tests:
             if ctx.sandbox_manager is None:

@@ -66,3 +66,37 @@ repositories:
       "autofix-test-target@1.0.0": "9907e3abd69879cb0b74f99e081bcf446ae6b6f0"
       # Distinct preference KeyError scenario (branch demo/preference-defect-v1.1.0)
       "autofix-test-target@1.1.0": "e4d6e2c45530b2ad1f17db9599fde05788b2bd91"
+
+  # ShelfWise-Pilot dogfood: planted defects on a demo branch (never main)
+  - id: shelfwise-pilot
+    sentry:
+      organization: mobcoder-j0
+      project: shelfwise-pilot
+      environments:
+        - staging
+    github:
+      owner: pranaya-mathur
+      repository: ShelfWise-Pilot
+      # PRs go against the demo branch so main is never touched
+      target_branch: demo/shelfwise-bugs
+      reviewers: []
+    local:
+      # FIXTURE-only convenience path; DRY_RUN/LIVE must clone the remote repo
+      path: ../ShelfWise
+    execution:
+      language: python
+      test_commands:
+        - ["{python}", "-m", "pytest", "-q", "--tb=short", "backend/tests/test_main.py", "backend/tests/test_audit_engine.py"]
+      lint_commands:
+        - ["{python}", "-m", "compileall", "-q", "backend/app"]
+      allowed_source_paths:
+        - "backend/app/**"
+      allowed_test_paths:
+        - "backend/tests/**"
+    policy:
+      max_source_files: 3
+      max_source_changed_lines: 50
+    release_mappings:
+      # Baseline commit containing the 5 planted defects
+      "shelfwise-pilot@1.0.0": "9c57f805926667639efea1c05abd9563e7938d70"
+      "shelfwise-pilot@1.0.1": "08af5db89f90be20b8b0ce95c4671b92afeeb6d1"

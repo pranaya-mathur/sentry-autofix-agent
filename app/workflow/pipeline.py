@@ -200,6 +200,7 @@ class RepairPipeline:
                 session=session,
                 patch=patch,
                 regression_test_path=test_path,
+                expected_exception=getattr(issue, "exception_type", None),
             )
             self.db.add(
                 ValidationArtifactRecord(
@@ -403,6 +404,16 @@ class RepairPipeline:
                 provider = build_scripted_provider_for_scenario(
                     job.scenario_label or "null_reference", session.workspace
                 )
+            elif self.settings.llm_provider == "bedrock":
+                import os
+
+                from app.agent.providers.bedrock_provider import BedrockConverseProvider
+
+                provider = BedrockConverseProvider(
+                    region=os.environ.get("BEDROCK_REGION") or os.environ.get("AWS_REGION") or "ap-south-1",
+                    default_model=self.settings.llm_model,
+                    max_tokens=int(os.environ.get("BEDROCK_MAX_TOKENS", "8192")),
+                )
             else:
                 from app.agent.providers.openai_provider import OpenAIProvider
 
@@ -418,6 +429,7 @@ class RepairPipeline:
             allowed_tools=default_allowed_tools(),
             sandbox_manager=self.sandbox,
             require_docker_for_tests=self.settings.execution_mode != ExecutionMode.FIXTURE,
+            expected_exception=getattr(issue, "exception_type", None),
         )
         engine = AgentEngine(
             provider=provider,

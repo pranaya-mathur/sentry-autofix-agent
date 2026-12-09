@@ -23,6 +23,7 @@ dependencies = [
     "pathspec>=0.12.1",
     "PyJWT[crypto]>=2.10.0",
     "cryptography>=44.0.0",
+    "boto3>=1.44.21",
 ]
 
 [project.optional-dependencies]
