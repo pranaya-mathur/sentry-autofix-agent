@@ -327,6 +327,11 @@ def build_default_registry() -> ToolRegistry:
         ctx.reproduction_plan = args
         return {"accepted": True}
 
+    def _exists_at_base(ctx: ToolContext, rel: str) -> bool:
+        proc = subprocess.run(["git", "cat-file", "-e", f"HEAD:{rel}"], cwd=ctx.session.workspace,
+                              capture_output=True, check=False)
+        return proc.returncode == 0
+
     def submit_candidate_patch(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         patch = args.get("unified_diff") or ""
         if not patch.strip():
@@ -349,20 +354,30 @@ def build_default_registry() -> ToolRegistry:
             patch_files = set(_re.findall(r"^\+\+\+ b/(\S+)", normalized, flags=_re.MULTILINE))
             import logging as _lg
 
-            if not (ctx.session.workspace / plan_test).exists() and plan_test not in patch_files:
+            if not _exists_at_base(ctx, plan_test) and plan_test not in patch_files:
                 raise ToolError(
                     f"Your reproduction plan's test_path '{plan_test}' does not exist in the repository "
                     "and is not added by this patch. Include that new test file (with its full content) "
                     "in the SAME unified diff as the source fix, then resubmit."
                 )
         # Pre-flight: a NEW regression test must fail with the Sentry exception on unfixed code.
-        if plan_test and plan_test in patch_files and not (ctx.session.workspace / plan_test).exists() \
-                and ctx.expected_exception and ctx.repro_precheck_attempts < 3:
+        if plan_test and plan_test in patch_files and not _exists_at_base(ctx, plan_test) \
+                and ctx.expected_exception:
+            if ctx.repro_precheck_attempts >= 3:
+                raise ToolError(
+                    "Pre-flight check failed 3 times: the new regression test still does not reproduce the Sentry "
+                    "exception on unfixed code. Call escalate_to_human instead of resubmitting."
+                )
             ctx.repro_precheck_attempts += 1
             from app.validation.patch_normalize import extract_file_sections
 
             test_only = extract_file_sections(normalized, {plan_test})
             ws = ctx.session.workspace
+            subprocess.run(["git", "add", "-A"], cwd=ws, capture_output=True, check=False)
+            saved = subprocess.run(["git", "diff", "--cached", "--binary", "HEAD"], cwd=ws,
+                                   capture_output=True, text=True, check=False).stdout
+            subprocess.run(["git", "reset", "-q", "--hard", "HEAD"], cwd=ws, capture_output=True, check=False)
+            subprocess.run(["git", "clean", "-fdq"], cwd=ws, capture_output=True, check=False)
             applied = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=ws,
                                      input=test_only, capture_output=True, text=True, check=False)
             try:
@@ -377,8 +392,11 @@ def build_default_registry() -> ToolRegistry:
                             f"Fix the test so it triggers {short}, then resubmit. pytest output tail:\n{out[-2500:]}"
                         )
             finally:
-                if applied.returncode == 0:
-                    (ws / plan_test).unlink(missing_ok=True)
+                subprocess.run(["git", "reset", "-q", "--hard", "HEAD"], cwd=ws, capture_output=True, check=False)
+                subprocess.run(["git", "clean", "-fdq"], cwd=ws, capture_output=True, check=False)
+                if saved.strip():
+                    subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=ws, input=saved,
+                                   capture_output=True, text=True, check=False)
         ctx.candidate_patch = normalized
         return {
             "accepted": True,
@@ -418,8 +436,10 @@ def build_default_registry() -> ToolRegistry:
             timeout=30,
             check=False,
         )
-        ctx.candidate_patch = patch
-        return {"applied": proc2.returncode == 0, "stderr": proc2.stderr}
+        # Scratch application only (for running tests); the final patch is set
+        # exclusively by submit_candidate_patch so its checks cannot be bypassed.
+        return {"applied": proc2.returncode == 0, "stderr": proc2.stderr,
+                "note": "Applied to scratch workspace only. Call submit_candidate_patch to submit."}
 
     def run_approved_test(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         # Only allow pytest-style relative targets under tests/
